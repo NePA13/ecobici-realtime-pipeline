@@ -65,6 +65,7 @@ resource "aws_cloudwatch_metric_alarm" "no_data" {
 # SNS needs to let CloudWatch publish alarms to the topic
 data "aws_iam_policy_document" "alerts_topic" {
   statement {
+    sid       = "AllowCloudWatchAlarms"
     actions   = ["sns:Publish"]
     resources = [aws_sns_topic.alerts.arn]
     principals {
@@ -78,6 +79,7 @@ data "aws_iam_policy_document" "alerts_topic" {
     }
   }
   statement {
+    sid       = "AllowAlertsLambda"
     actions   = ["sns:Publish"]
     resources = [aws_sns_topic.alerts.arn]
     principals {

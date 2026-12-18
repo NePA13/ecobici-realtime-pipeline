@@ -51,22 +51,29 @@ resource "aws_s3_bucket_public_access_block" "data" {
   restrict_public_buckets = true
 }
 
-# ---------------- Streaming ----------------
+# ---------------- Queue ----------------
 
-resource "aws_kinesis_stream" "stations" {
-  name             = "${local.name}-stations"
-  retention_period = 24
+# FIFO queue: MessageGroupId = station_id keeps each station's updates in order
+resource "aws_sqs_queue" "stations" {
+  name                        = "${local.name}-stations.fifo"
+  fifo_queue                  = true
+  deduplication_scope         = "messageGroup"
+  fifo_throughput_limit       = "perMessageGroupId"
+  visibility_timeout_seconds  = 180 # 6x the consumer timeout, as AWS recommends
+  message_retention_seconds   = 86400
+  receive_wait_time_seconds   = 20 # long polling: fewer empty receives
+  content_based_deduplication = false
 
-  # PROVISIONED with 1 shard is the cheapest option for this volume
-  stream_mode_details {
-    stream_mode = "PROVISIONED"
-  }
-  shard_count = 1
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.consumer_dlq.arn
+    maxReceiveCount     = 3
+  })
 }
 
-# Records the consumer could not process after all retries end up here
+# Messages the consumer could not process after 3 tries end up here
 resource "aws_sqs_queue" "consumer_dlq" {
-  name                      = "${local.name}-consumer-dlq"
+  name                      = "${local.name}-consumer-dlq.fifo"
+  fifo_queue                = true
   message_retention_seconds = 1209600 # 14 days
 }
 

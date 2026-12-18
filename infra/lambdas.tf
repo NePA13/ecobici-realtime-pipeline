@@ -18,13 +18,13 @@ locals {
       timeout = 50
       memory  = 256
       env = {
-        STREAM_NAME     = aws_kinesis_stream.stations.name
+        QUEUE_URL       = aws_sqs_queue.stations.url
         SNAPSHOT_BUCKET = aws_s3_bucket.data.bucket
       }
     }
     consumer = {
       handler = "consumer.handler.handler"
-      timeout = 60
+      timeout = 30
       memory  = 256
       env = {
         STATE_TABLE      = aws_dynamodb_table.state.name
@@ -105,8 +105,8 @@ resource "aws_iam_role_policy_attachment" "logs" {
 
 data "aws_iam_policy_document" "producer" {
   statement {
-    actions   = ["kinesis:PutRecords", "kinesis:PutRecord"]
-    resources = [aws_kinesis_stream.stations.arn]
+    actions   = ["sqs:SendMessage"]
+    resources = [aws_sqs_queue.stations.arn]
   }
   statement {
     actions   = ["s3:GetObject", "s3:PutObject"]
@@ -122,15 +122,9 @@ data "aws_iam_policy_document" "producer" {
 data "aws_iam_policy_document" "consumer" {
   statement {
     actions = [
-      "kinesis:GetRecords", "kinesis:GetShardIterator", "kinesis:DescribeStream",
-      "kinesis:DescribeStreamSummary", "kinesis:ListShards",
+      "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes", "sqs:ChangeMessageVisibility",
     ]
-    resources = [aws_kinesis_stream.stations.arn]
-  }
-  statement {
-    # ListStreams does not support resource-level permissions
-    actions   = ["kinesis:ListStreams"]
-    resources = ["*"]
+    resources = [aws_sqs_queue.stations.arn]
   }
   statement {
     actions   = ["dynamodb:UpdateItem"]
@@ -139,10 +133,6 @@ data "aws_iam_policy_document" "consumer" {
   statement {
     actions   = ["dynamodb:BatchWriteItem", "dynamodb:PutItem"]
     resources = [aws_dynamodb_table.history.arn]
-  }
-  statement {
-    actions   = ["sqs:SendMessage"]
-    resources = [aws_sqs_queue.consumer_dlq.arn]
   }
 }
 
@@ -225,21 +215,10 @@ resource "aws_lambda_permission" "alerts" {
 }
 
 resource "aws_lambda_event_source_mapping" "consumer" {
-  event_source_arn                   = aws_kinesis_stream.stations.arn
-  function_name                      = aws_lambda_function.fn["consumer"].arn
-  starting_position                  = "LATEST"
-  batch_size                         = 200
-  maximum_batching_window_in_seconds = 5
-  function_response_types            = ["ReportBatchItemFailures"]
-  bisect_batch_on_function_error     = true
-  maximum_retry_attempts             = 3
-  maximum_record_age_in_seconds      = 3600
-
-  destination_config {
-    on_failure {
-      destination_arn = aws_sqs_queue.consumer_dlq.arn
-    }
-  }
+  event_source_arn        = aws_sqs_queue.stations.arn
+  function_name           = aws_lambda_function.fn["consumer"].arn
+  batch_size              = 10 # FIFO queues allow up to 10 messages per batch
+  function_response_types = ["ReportBatchItemFailures"]
 
   depends_on = [aws_iam_role_policy.fn]
 }

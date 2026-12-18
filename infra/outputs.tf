@@ -11,6 +11,6 @@ output "cloudwatch_dashboard" {
   value = "https://${var.aws_region}.console.aws.amazon.com/cloudwatch/home?region=${var.aws_region}#dashboards/dashboard/${aws_cloudwatch_dashboard.pipeline.dashboard_name}"
 }
 
-output "kinesis_stream" {
-  value = aws_kinesis_stream.stations.name
+output "queue_name" {
+  value = aws_sqs_queue.stations.name
 }

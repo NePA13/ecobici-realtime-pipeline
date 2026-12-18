@@ -1,15 +1,15 @@
 # ---------------- Alarms (they notify the same SNS topic) ----------------
 
-# The consumer is falling behind: records wait in Kinesis for more than 5 minutes
+# The consumer is falling behind: a message has waited in the queue for more than 5 minutes
 resource "aws_cloudwatch_metric_alarm" "consumer_lag" {
   alarm_name          = "${local.name}-consumer-lag"
-  namespace           = "AWS/Lambda"
-  metric_name         = "IteratorAge"
-  dimensions          = { FunctionName = aws_lambda_function.fn["consumer"].function_name }
+  namespace           = "AWS/SQS"
+  metric_name         = "ApproximateAgeOfOldestMessage"
+  dimensions          = { QueueName = aws_sqs_queue.stations.name }
   statistic           = "Maximum"
   period              = 300
   evaluation_periods  = 1
-  threshold           = 300000
+  threshold           = 300
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
   alarm_actions       = [aws_sns_topic.alerts.arn]
@@ -154,11 +154,11 @@ resource "aws_cloudwatch_dashboard" "pipeline" {
         width  = 12
         height = 6
         properties = {
-          title   = "Consumer iterator age (ms)"
+          title   = "Oldest message waiting in the queue (s)"
           region  = var.aws_region
           stat    = "Maximum"
           period  = 60
-          metrics = [["AWS/Lambda", "IteratorAge", "FunctionName", aws_lambda_function.fn["consumer"].function_name]]
+          metrics = [["AWS/SQS", "ApproximateAgeOfOldestMessage", "QueueName", aws_sqs_queue.stations.name]]
         }
       },
     ]

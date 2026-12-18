@@ -4,7 +4,8 @@
 2. Validates every station.
 3. Compares with the previous poll (snapshot in S3) and keeps only the
    stations whose state changed.
-4. Sends those stations to Kinesis (partition key = station_id).
+4. Sends those stations to an SQS FIFO queue. MessageGroupId = station_id,
+   so messages of the same station are always processed in order.
 """
 import json
 import os
@@ -14,21 +15,21 @@ import boto3
 
 from common import gbfs
 
-STREAM_NAME = os.environ.get("STREAM_NAME", "")
+QUEUE_URL = os.environ.get("QUEUE_URL", "")
 SNAPSHOT_BUCKET = os.environ.get("SNAPSHOT_BUCKET", "")
 SNAPSHOT_KEY = os.environ.get("SNAPSHOT_KEY", "producer/last_snapshot.json")
 METRICS_NAMESPACE = os.environ.get("METRICS_NAMESPACE", "EcobiciPipeline")
-KINESIS_BATCH = 500  # max records per PutRecords call
+SQS_BATCH = 10  # max messages per SendMessageBatch call
 
-_kinesis = None
+_sqs = None
 _s3 = None
 
 
-def kinesis():
-    global _kinesis
-    if _kinesis is None:
-        _kinesis = boto3.client("kinesis")
-    return _kinesis
+def sqs():
+    global _sqs
+    if _sqs is None:
+        _sqs = boto3.client("sqs")
+    return _sqs
 
 
 def s3():
@@ -55,25 +56,30 @@ def save_snapshot(snapshot):
     )
 
 
-def send_to_kinesis(records):
-    """Send records in batches; retry the ones Kinesis rejects once.
+def send_to_queue(records):
+    """Send records in batches of 10; retry the ones SQS rejects once.
 
     Returns the set of station_ids that could not be delivered.
     """
     failed_ids = set()
-    for start in range(0, len(records), KINESIS_BATCH):
-        batch = records[start:start + KINESIS_BATCH]
-        pending = batch
+    for start in range(0, len(records), SQS_BATCH):
+        pending = records[start:start + SQS_BATCH]
         for attempt in range(2):
             entries = [
-                {"Data": json.dumps(r).encode("utf-8"), "PartitionKey": r["station_id"]}
-                for r in pending
+                {
+                    "Id": str(i),
+                    "MessageBody": json.dumps(r),
+                    "MessageGroupId": r["station_id"],
+                    # Same station + same poll -> same id, so SQS drops accidental duplicates
+                    "MessageDeduplicationId": f'{r["station_id"]}-{r["ingested_at_ms"]}',
+                }
+                for i, r in enumerate(pending)
             ]
-            resp = kinesis().put_records(StreamName=STREAM_NAME, Records=entries)
-            if resp.get("FailedRecordCount", 0) == 0:
-                pending = []
+            resp = sqs().send_message_batch(QueueUrl=QUEUE_URL, Entries=entries)
+            failed_idx = {int(f["Id"]) for f in resp.get("Failed", [])}
+            pending = [r for i, r in enumerate(pending) if i in failed_idx]
+            if not pending:
                 break
-            pending = [r for r, res in zip(pending, resp["Records"]) if "ErrorCode" in res]
             time.sleep(0.2 * (attempt + 1))
         failed_ids.update(r["station_id"] for r in pending)
     return failed_ids
@@ -104,7 +110,7 @@ def handler(event, context):
         record["feed_last_updated"] = feed_last_updated
         record["ingested_at_ms"] = ingested_at_ms
 
-    failed_ids = send_to_kinesis(changed) if changed else set()
+    failed_ids = send_to_queue(changed) if changed else set()
 
     # Stations we could not send keep their old fingerprint, so the next poll retries them
     for sid in failed_ids:
@@ -118,7 +124,7 @@ def handler(event, context):
         "StationsPolled": (len(stations), "Count"),
         "StationsChanged": (len(changed), "Count"),
         "InvalidStations": (invalid, "Count"),
-        "KinesisFailedRecords": (len(failed_ids), "Count"),
+        "QueueFailedRecords": (len(failed_ids), "Count"),
         "ProducerDurationMs": (int((time.time() - started) * 1000), "Milliseconds"),
     })
 

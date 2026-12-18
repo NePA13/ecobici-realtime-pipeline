@@ -1,9 +1,9 @@
-"""End-to-end tests on fake AWS (moto): producer -> Kinesis -> consumer -> DynamoDB -> API / alerts."""
-import base64
+"""End-to-end tests on fake AWS (moto): producer -> SQS FIFO -> consumer -> DynamoDB -> API / alerts."""
 import json
 import time
 
 import boto3
+import pytest
 
 import alerts.handler as alerts_h
 import api.handler as api_h
@@ -16,19 +16,35 @@ def feed(*stations):
     return {"last_updated": int(time.time()), "ttl": 10, "data": {"stations": list(stations)}}
 
 
-def read_stream():
-    kinesis = boto3.client("kinesis")
-    shard = kinesis.describe_stream(StreamName="test-stream")["StreamDescription"]["Shards"][0]["ShardId"]
-    it = kinesis.get_shard_iterator(StreamName="test-stream", ShardId=shard,
-                                    ShardIteratorType="TRIM_HORIZON")["ShardIterator"]
-    return kinesis.get_records(ShardIterator=it)["Records"]
+_seen = []
 
 
-def as_lambda_event(kinesis_records):
-    return {"Records": [
-        {"kinesis": {"data": base64.b64encode(r["Data"]).decode(), "sequenceNumber": r["SequenceNumber"]}}
-        for r in kinesis_records
-    ]}
+@pytest.fixture(autouse=True)
+def _reset_seen():
+    _seen.clear()
+
+
+def read_queue():
+    """All messages the producer has sent so far, oldest first (like reading a stream)."""
+    sqs = boto3.client("sqs")
+    while True:
+        resp = sqs.receive_message(QueueUrl=producer_h.QUEUE_URL, MaxNumberOfMessages=10,
+                                   AttributeNames=["MessageGroupId"])
+        msgs = resp.get("Messages", [])
+        if not msgs:
+            return list(_seen)
+        for m in msgs:
+            _seen.append({"messageId": m["MessageId"], "body": m["Body"],
+                          "group": m["Attributes"]["MessageGroupId"]})
+            sqs.delete_message(QueueUrl=producer_h.QUEUE_URL, ReceiptHandle=m["ReceiptHandle"])
+
+
+def as_lambda_event(messages):
+    return {"Records": [{"messageId": m["messageId"], "body": m["body"]} for m in messages]}
+
+
+def message(msg_id, data):
+    return {"messageId": msg_id, "body": data if isinstance(data, str) else json.dumps(data)}
 
 
 def run_producer(monkeypatch, data):
@@ -41,9 +57,9 @@ def run_producer(monkeypatch, data):
 def test_producer_sends_valid_stations_and_skips_invalid(aws, monkeypatch):
     result = run_producer(monkeypatch, feed(make_station("1"), make_station("2"), make_station("3", num_bikes_available=-5)))
     assert result == {"polled": 3, "valid": 2, "invalid": 1, "changed": 2, "failed": 0}
-    records = read_stream()
-    assert sorted(r["PartitionKey"] for r in records) == ["1", "2"]
-    body = json.loads(records[0]["Data"])
+    records = read_queue()
+    assert sorted(r["group"] for r in records) == ["1", "2"]  # MessageGroupId = station_id
+    body = json.loads(records[0]["body"])
     assert "ingested_at_ms" in body and "feed_last_updated" in body
 
 
@@ -51,11 +67,11 @@ def test_producer_second_poll_only_sends_changes(aws, monkeypatch):
     run_producer(monkeypatch, feed(make_station("1", bikes=5), make_station("2", bikes=5)))
     result = run_producer(monkeypatch, feed(make_station("1", bikes=5), make_station("2", bikes=2)))
     assert result["changed"] == 1
-    assert len(read_stream()) == 3  # 2 from the first poll + 1 change
+    assert len(read_queue()) == 3  # 2 from the first poll + 1 change
 
 
 def test_producer_keeps_failed_stations_for_retry(aws, monkeypatch):
-    monkeypatch.setattr(producer_h, "send_to_kinesis", lambda records: {"2"})
+    monkeypatch.setattr(producer_h, "send_to_queue", lambda records: {"2"})
     run_producer(monkeypatch, feed(make_station("1"), make_station("2")))
     snapshot = json.loads(boto3.client("s3").get_object(Bucket="test-bucket", Key=producer_h.SNAPSHOT_KEY)["Body"].read())
     assert "1" in snapshot and "2" not in snapshot  # station 2 will be sent again next minute
@@ -65,7 +81,7 @@ def test_producer_keeps_failed_stations_for_retry(aws, monkeypatch):
 
 def test_consumer_writes_state_and_history(aws, monkeypatch):
     run_producer(monkeypatch, feed(make_station("1", bikes=0), make_station("2", bikes=7)))
-    result = consumer_h.handler(as_lambda_event(read_stream()), None)
+    result = consumer_h.handler(as_lambda_event(read_queue()), None)
     assert result == {"batchItemFailures": []}
 
     state = boto3.resource("dynamodb").Table("test-state")
@@ -80,39 +96,38 @@ def test_consumer_writes_state_and_history(aws, monkeypatch):
 
 def test_consumer_is_idempotent(aws, monkeypatch):
     run_producer(monkeypatch, feed(make_station("1")))
-    event = as_lambda_event(read_stream())
+    event = as_lambda_event(read_queue())
     consumer_h.handler(event, None)
-    consumer_h.handler(event, None)  # Kinesis can deliver the same record twice
+    consumer_h.handler(event, None)  # SQS can deliver the same message twice
     assert len(boto3.resource("dynamodb").Table("test-history").scan()["Items"]) == 1
 
 
 def test_consumer_clears_empty_since_when_bikes_return(aws, monkeypatch):
     run_producer(monkeypatch, feed(make_station("1", bikes=0)))
-    consumer_h.handler(as_lambda_event(read_stream()), None)
+    consumer_h.handler(as_lambda_event(read_queue()), None)
     run_producer(monkeypatch, feed(make_station("1", bikes=3)))
-    consumer_h.handler(as_lambda_event(read_stream()[1:]), None)
+    consumer_h.handler(as_lambda_event(read_queue()[1:]), None)
     item = boto3.resource("dynamodb").Table("test-state").get_item(Key={"station_id": "1"})["Item"]
     assert item["bikes"] == 3 and "empty_since" not in item
 
 
 def test_consumer_ignores_older_record_after_newer_one(aws):
-    def rec(seq, bikes, ingested):
-        data = {**make_station("1", bikes=bikes), "ingested_at_ms": ingested}
-        return {"kinesis": {"data": base64.b64encode(json.dumps(data).encode()).decode(), "sequenceNumber": seq}}
-    consumer_h.handler({"Records": [rec("2", 9, 2000), rec("1", 1, 1000)]}, None)
+    def rec(msg_id, bikes, ingested):
+        return message(msg_id, {**make_station("1", bikes=bikes), "ingested_at_ms": ingested})
+    consumer_h.handler({"Records": [rec("b", 9, 2000), rec("a", 1, 1000)]}, None)
     item = boto3.resource("dynamodb").Table("test-state").get_item(Key={"station_id": "1"})["Item"]
     assert item["bikes"] == 9
 
 
 def test_consumer_skips_garbage_without_failing_batch(aws):
-    bad = {"kinesis": {"data": base64.b64encode(b"not json").decode(), "sequenceNumber": "1"}}
-    invalid = {"kinesis": {"data": base64.b64encode(json.dumps({"station_id": "1"}).encode()).decode(), "sequenceNumber": "2"}}
+    bad = message("1", "not json")
+    invalid = message("2", {"station_id": "1"})
     assert consumer_h.handler({"Records": [bad, invalid]}, None) == {"batchItemFailures": []}
 
 
-def test_consumer_reports_only_the_failed_record(aws, monkeypatch):
-    run_producer(monkeypatch, feed(make_station("1"), make_station("2")))
-    records = read_stream()
+def test_consumer_returns_failed_message_and_the_ones_after_it(aws, monkeypatch):
+    run_producer(monkeypatch, feed(make_station("1"), make_station("2"), make_station("3")))
+    records = read_queue()
     original = consumer_h.update_state
 
     def flaky(record):
@@ -122,8 +137,10 @@ def test_consumer_reports_only_the_failed_record(aws, monkeypatch):
 
     monkeypatch.setattr(consumer_h, "update_state", flaky)
     result = consumer_h.handler(as_lambda_event(records), None)
-    failed_seq = [r["SequenceNumber"] for r in records if r["PartitionKey"] == "2"]
-    assert result == {"batchItemFailures": [{"itemIdentifier": failed_seq[0]}]}
+    order = [r["group"] for r in records]
+    expected = [{"itemIdentifier": r["messageId"]} for r in records[order.index("2"):]]
+    # FIFO: the failed message and everything after it go back to the queue
+    assert result == {"batchItemFailures": expected}
 
 
 # ---------- api ----------
@@ -135,7 +152,7 @@ def api_event(path, params=None, query=None, method="GET"):
 
 def test_api_lists_stations_with_names_and_summary(aws, monkeypatch):
     run_producer(monkeypatch, feed(make_station("1", bikes=0), make_station("2", bikes=7)))
-    consumer_h.handler(as_lambda_event(read_stream()), None)
+    consumer_h.handler(as_lambda_event(read_queue()), None)
     monkeypatch.setattr(api_h.gbfs, "fetch_json", lambda url, timeout=10: {"data": {"stations": [
         {"station_id": "1", "name": "Reforma", "lat": 19.4, "lon": -99.1, "capacity": 20}]}})
 
@@ -150,7 +167,7 @@ def test_api_lists_stations_with_names_and_summary(aws, monkeypatch):
 
 def test_api_history_and_validation(aws, monkeypatch):
     run_producer(monkeypatch, feed(make_station("1", bikes=4)))
-    consumer_h.handler(as_lambda_event(read_stream()), None)
+    consumer_h.handler(as_lambda_event(read_queue()), None)
 
     ok = api_h.handler(api_event("/stations/1/history", {"station_id": "1"}, {"hours": "6"}), None)
     assert json.loads(ok["body"])["points"][0]["bikes"] == 4

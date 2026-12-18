@@ -1,4 +1,4 @@
-"""Consumer: triggered by Kinesis.
+"""Consumer: triggered by the SQS FIFO queue.
 
 For every record it:
 1. Validates it again (never trust the stream blindly).
@@ -6,10 +6,11 @@ For every record it:
    When a station has 0 bikes it remembers since when (empty_since).
 3. Appends a row to the history table (expires after HISTORY_TTL_DAYS).
 
-Uses ReportBatchItemFailures: if one record fails, only that record is retried,
-not the whole batch. Records that keep failing end up in the SQS dead-letter queue.
+Uses ReportBatchItemFailures: only failed messages go back to the queue.
+Because the queue is FIFO, once one message fails we also return every message
+after it, so a station's updates are never applied out of order.
+Messages that fail 3 times are moved to the dead-letter queue (redrive policy).
 """
-import base64
 import json
 import os
 import time
@@ -33,8 +34,8 @@ def dynamodb():
     return _dynamodb
 
 
-def decode(kinesis_record):
-    return json.loads(base64.b64decode(kinesis_record["kinesis"]["data"]))
+def decode(message):
+    return json.loads(message["body"])
 
 
 def update_state(record):
@@ -74,7 +75,7 @@ def update_state(record):
 def history_item(record):
     return {
         "station_id": record["station_id"],
-        "ts": record["ingested_at_ms"],  # same record replayed -> same key -> no duplicates
+        "ts": record["ingested_at_ms"],  # same message redelivered -> same key -> no duplicates
         "bikes": record["num_bikes_available"],
         "docks": record["num_docks_available"],
         "last_reported": record["last_reported"],
@@ -89,31 +90,32 @@ def handler(event, context):
     history_rows = []
     now_ms = int(time.time() * 1000)
 
-    for kr in event.get("Records", []):
-        seq = kr["kinesis"]["sequenceNumber"]
+    records = event.get("Records", [])
+    for position, msg in enumerate(records):
+        msg_id = msg["messageId"]
         try:
-            raw = decode(kr)
-        except (ValueError, KeyError):
+            raw = decode(msg)
+        except (ValueError, KeyError, TypeError):
             invalid += 1
-            print(json.dumps({"level": "WARN", "msg": "undecodable record", "seq": seq}))
+            print(json.dumps({"level": "WARN", "msg": "undecodable message", "id": msg_id}))
             continue
 
         record, error = gbfs.normalize_station(raw)
         if record is None or not isinstance(raw.get("ingested_at_ms"), int):
             invalid += 1
-            print(json.dumps({"level": "WARN", "msg": "invalid record", "reason": error or "missing_ingested_at_ms", "seq": seq}))
+            print(json.dumps({"level": "WARN", "msg": "invalid record", "reason": error or "missing_ingested_at_ms", "id": msg_id}))
             continue
         record["ingested_at_ms"] = raw["ingested_at_ms"]
 
         try:
             update_state(record)
         except dynamodb().meta.client.exceptions.ConditionalCheckFailedException:
-            stale += 1  # an older record arrived after a newer one: skip it
+            stale += 1  # an older update arrived after a newer one: skip it
             continue
-        except Exception as exc:  # noqa: BLE001 - report and let Kinesis retry this record
-            print(json.dumps({"level": "ERROR", "msg": "state update failed", "seq": seq, "error": str(exc)}))
-            failures.append({"itemIdentifier": seq})
-            continue
+        except Exception as exc:  # noqa: BLE001 - return it (and the rest) to the queue
+            print(json.dumps({"level": "ERROR", "msg": "state update failed", "id": msg_id, "error": str(exc)}))
+            failures = [{"itemIdentifier": m["messageId"]} for m in records[position:]]
+            break
 
         history_rows.append(history_item(record))
         latencies.append(now_ms - record["ingested_at_ms"])

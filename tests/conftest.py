@@ -12,7 +12,6 @@ os.environ.update({
     "AWS_DEFAULT_REGION": "us-east-1",
     "AWS_ACCESS_KEY_ID": "testing",
     "AWS_SECRET_ACCESS_KEY": "testing",
-    "STREAM_NAME": "test-stream",
     "SNAPSHOT_BUCKET": "test-bucket",
     "STATE_TABLE": "test-state",
     "HISTORY_TABLE": "test-history",
@@ -38,7 +37,7 @@ def make_station(station_id="1", bikes=5, docks=10, **overrides):
 
 @pytest.fixture
 def aws():
-    """Fake AWS (moto) with the same tables, stream, bucket and topic as Terraform creates."""
+    """Fake AWS (moto) with the same tables, queue, bucket and topic as Terraform creates."""
     with mock_aws():
         ddb = boto3.client("dynamodb")
         ddb.create_table(
@@ -59,7 +58,10 @@ def aws():
             ],
             BillingMode="PAY_PER_REQUEST",
         )
-        boto3.client("kinesis").create_stream(StreamName="test-stream", ShardCount=1)
+        queue_url = boto3.client("sqs").create_queue(
+            QueueName="test-stations.fifo",
+            Attributes={"FifoQueue": "true"},
+        )["QueueUrl"]
         boto3.client("s3").create_bucket(Bucket="test-bucket")
         topic = boto3.client("sns").create_topic(Name="test-topic")["TopicArn"]
         os.environ["TOPIC_ARN"] = topic
@@ -70,9 +72,10 @@ def aws():
         import consumer.handler as consumer_h
         import producer.handler as producer_h
         for mod in (producer_h, consumer_h, api_h, alerts_h):
-            for attr in ("_kinesis", "_s3", "_dynamodb", "_sns"):
+            for attr in ("_sqs", "_s3", "_dynamodb", "_sns"):
                 if hasattr(mod, attr):
                     setattr(mod, attr, None)
         alerts_h.TOPIC_ARN = topic
+        producer_h.QUEUE_URL = queue_url
         api_h._info_cache.update({"loaded_at": 0, "index": {}})
         yield

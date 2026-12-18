@@ -1,0 +1,4 @@
+pytest
+pytest-cov
+moto[dynamodb,kinesis,s3,sns]>=5
+boto3

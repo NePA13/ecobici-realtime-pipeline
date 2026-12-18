@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ecobici en tiempo real</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Ecobici en tiempo real</h1>
+      <p class="sub">Datos en vivo de las estaciones de la CDMX · se actualiza cada minuto</p>
+    </div>
+    <p id="updated" class="sub">Cargando…</p>
+  </header>
+
+  <section class="kpis">
+    <div class="kpi"><span id="k-bikes">–</span><label>bicis disponibles</label></div>
+    <div class="kpi"><span id="k-docks">–</span><label>anclajes libres</label></div>
+    <div class="kpi"><span id="k-active">–</span><label>estaciones activas</label></div>
+    <div class="kpi warn"><span id="k-empty">–</span><label>estaciones sin bicis</label></div>
+  </section>
+
+  <main>
+    <div id="map"></div>
+    <aside id="detail">
+      <h2>Detalle</h2>
+      <p class="hint">Da clic en una estación del mapa para ver sus últimas 24 horas.</p>
+      <div id="detail-body"></div>
+    </aside>
+  </main>
+
+  <footer>
+    <span class="legend"><i class="dot red"></i>0 bicis</span>
+    <span class="legend"><i class="dot amber"></i>1–3</span>
+    <span class="legend"><i class="dot green"></i>4+</span>
+    <span class="legend"><i class="dot gray"></i>fuera de servicio</span>
+    <span class="credit">Fuente: feed GBFS público de Ecobici · Pipeline: Kinesis + Lambda + DynamoDB</span>
+  </footer>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

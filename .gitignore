@@ -1,0 +1,12 @@
+__pycache__/
+.pytest_cache/
+.coverage
+infra/.terraform/
+infra/build/
+infra/bootstrap/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+infra/backend.hcl
+infra/tfplan

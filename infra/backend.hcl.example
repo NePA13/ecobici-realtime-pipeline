@@ -1,0 +1,3 @@
+bucket = "ecobici-pipeline-tfstate-<TU_ACCOUNT_ID>"
+key    = "ecobici-pipeline/terraform.tfstate"
+region = "us-east-1"

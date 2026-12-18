@@ -68,8 +68,12 @@ data "aws_iam_policy_document" "github_trust" {
       test     = "StringLike"
       variable = "token.actions.githubusercontent.com:sub"
       values = [
+              values = [
         "repo:${var.github_repo}:ref:refs/heads/main",
         "repo:${var.github_repo}:pull_request",
+        "repo:NePA13@145502852/ecobici-realtime-pipeline@1501391192:ref:refs/heads/main",
+        "repo:NePA13@145502852/ecobici-realtime-pipeline@1501391192:pull_request",
+      ]
       ]
     }
   }
